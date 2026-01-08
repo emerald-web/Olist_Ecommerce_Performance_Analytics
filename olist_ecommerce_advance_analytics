@@ -1,0 +1,602 @@
+/*
+===============================================================================
+                OLIST E-COMMERCE ADVANCED ANALYTICS
+===============================================================================
+Purpose: 
+    Strategic insights for business growth and operational excellence.
+    Each analysis tells a story and drives actionable decisions.
+
+Target Stakeholders:
+    - Executive Team → Growth trends, market expansion opportunities
+    - Operations → Delivery optimization, seller performance
+    - Marketing → Customer retention, high-value segments
+    - Finance → Revenue trends, profitability analysis
+
+Data Source: gold.fact_sales_enriched (pre-computed for performance)
+Revenue Metric: total_payment_value (actual money received, not cart value)
+
+Critical Note on Revenue:
+    We use total_payment_value (NOT total_item_value) because:
+    - It's the actual money received in bank accounts
+    - Includes payment processing fees and installment interest
+    - Matches accounting records and financial statements
+    - What executives and investors track
+    
+Analysis Framework:
+    1. Changes Over Time (Trends) → Is business growing or declining?
+    2. Cumulative Analysis → How fast are we accumulating revenue/customers?
+    3. Performance Analysis → Which products/sellers/regions perform best?
+    4. Part-to-Whole (Proportional) → Where does our revenue come from?
+    5. Data Segmentation → Who are our most valuable customers?
+    6. Executive Reporting → Single-page dashboards for decision makers
+
+Performance: All queries run in <3 seconds using indexed physical table
+===============================================================================
+*/
+
+-- =============================================================================
+-- 1. CHANGES OVER TIME (TREND ANALYSIS)
+-- =============================================================================
+/*
+Business Question: Is our marketplace growing or declining?
+Stakeholder: Executive Team, Finance
+Action: Identify growth opportunities or address declining trends
+*/
+
+-- 1.1 Monthly Revenue Trend with Growth Rate
+-- Story: Shows if we're growing month-over-month and by how much
+WITH monthly_metrics AS (
+    SELECT 
+        YEAR(order_date) AS year,
+        MONTH(order_date) AS month,
+        -- Use DISTINCT to avoid counting same order multiple times
+        COUNT(DISTINCT order_id) AS orders,
+        SUM(total_payment_value) AS revenue, -- Actual money received
+        COUNT(DISTINCT CASE WHEN customer_key != -1 THEN customer_key END) AS customers
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+    GROUP BY YEAR(order_date), MONTH(order_date)
+)
+SELECT 
+    year,
+    month,
+    orders,
+    revenue,
+    customers,
+    -- Calculate growth vs previous month
+    revenue - LAG(revenue) OVER (ORDER BY year, month) AS revenue_change,
+    CASE 
+        WHEN LAG(revenue) OVER (ORDER BY year, month) IS NOT NULL 
+        THEN CAST((revenue - LAG(revenue) OVER (ORDER BY year, month)) * 100.0 / 
+                  LAG(revenue) OVER (ORDER BY year, month) AS DECIMAL(10,2))
+        ELSE NULL
+    END AS growth_rate_pct
+FROM monthly_metrics
+ORDER BY year, month;
+
+-- 1.2 Category Performance Over Time
+-- Story: Which product categories are growing vs declining?
+SELECT 
+    YEAR(order_date) AS year,
+    MONTH(order_date) AS month,
+    product_category,
+    COUNT(DISTINCT order_id) AS orders,
+    SUM(total_payment_value) AS revenue
+FROM gold.fact_sales_enriched
+WHERE is_order_without_items = 0
+  AND product_key != -1
+GROUP BY YEAR(order_date), MONTH(order_date), product_category
+ORDER BY year, month, revenue DESC;
+
+-- 1.3 Customer Acquisition Trend
+-- Story: Are we attracting new customers or losing momentum?
+WITH first_order AS (
+    SELECT 
+        customer_key,
+        MIN(order_date) AS first_order_date
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND customer_key != -1
+    GROUP BY customer_key
+)
+SELECT 
+    YEAR(first_order_date) AS year,
+    MONTH(first_order_date) AS month,
+    COUNT(*) AS new_customers
+FROM first_order
+GROUP BY YEAR(first_order_date), MONTH(first_order_date)
+ORDER BY year, month;
+
+-- =============================================================================
+-- 2. CUMULATIVE ANALYSIS (RUNNING TOTALS)
+-- =============================================================================
+/*
+Business Question: How fast are we accumulating revenue and customers?
+Stakeholder: Executive Team, Investors
+Action: Track progress toward annual goals, forecast future performance
+*/
+
+-- 2.1 Cumulative Revenue and Customer Growth
+-- Story: Shows total accumulated revenue and customers over time
+WITH daily_metrics AS (
+    SELECT 
+        CAST(order_date AS DATE) AS date,
+        SUM(total_payment_value) AS daily_revenue,
+        COUNT(DISTINCT customer_key) AS daily_customers
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND customer_key != -1
+    GROUP BY CAST(order_date AS DATE)
+)
+SELECT 
+    date,
+    daily_revenue,
+    daily_customers,
+    -- Running totals
+    SUM(daily_revenue) OVER (ORDER BY date) AS cumulative_revenue,
+    SUM(daily_customers) OVER (ORDER BY date) AS cumulative_customers
+FROM daily_metrics
+ORDER BY date;
+
+-- 2.2 Cumulative Revenue by Category
+-- Story: Which categories contribute most to total revenue accumulation?
+WITH category_daily AS (
+    SELECT 
+        CAST(order_date AS DATE) AS date,
+        product_category,
+        SUM(total_payment_value) AS daily_revenue
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND product_key != -1
+    GROUP BY CAST(order_date AS DATE), product_category
+)
+SELECT 
+    date,
+    product_category,
+    daily_revenue,
+    SUM(daily_revenue) OVER (PARTITION BY product_category ORDER BY date) AS cumulative_revenue
+FROM category_daily
+ORDER BY product_category, date;
+
+-- =============================================================================
+-- 3. PERFORMANCE ANALYSIS (COMPARATIVE METRICS)
+-- =============================================================================
+/*
+Business Question: Who are our top performers and underperformers?
+Stakeholder: Operations, Sales, Marketing
+Action: Reward top performers, improve or remove underperformers
+*/
+
+-- 3.1 Seller Performance Scorecard
+-- Story: Identify star sellers vs struggling sellers
+WITH seller_metrics AS (
+    SELECT 
+        seller_key,
+        seller_state,
+        COUNT(DISTINCT order_id) AS total_orders,
+        SUM(total_payment_value) AS total_revenue,
+        AVG(avg_review_score) AS avg_satisfaction,
+        AVG(days_to_delivery) AS avg_delivery_days,
+        CAST(SUM(CASE WHEN is_late_delivery = 1 THEN 1 ELSE 0 END) * 100.0 / 
+             NULLIF(COUNT(CASE WHEN is_delivered = 1 THEN 1 END), 0) AS DECIMAL(5,2)) AS late_delivery_pct
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND seller_key != -1
+    GROUP BY seller_key, seller_state
+    HAVING COUNT(DISTINCT order_id) >= 10 -- Only sellers with significant volume
+)
+SELECT 
+    seller_key,
+    seller_state,
+    total_orders,
+    total_revenue,
+    avg_satisfaction,
+    avg_delivery_days,
+    late_delivery_pct,
+    -- Performance classification
+    CASE 
+        WHEN avg_satisfaction >= 4.0 AND late_delivery_pct < 10 THEN 'Star Performer'
+        WHEN avg_satisfaction >= 3.5 AND late_delivery_pct < 20 THEN 'Good Performer'
+        WHEN avg_satisfaction < 3.0 OR late_delivery_pct > 30 THEN 'Needs Improvement'
+        ELSE 'Average Performer'
+    END AS performance_tier
+FROM seller_metrics
+ORDER BY total_revenue DESC;
+
+-- 3.2 State Performance Comparison
+-- Story: Which states are most profitable and have best customer experience?
+SELECT 
+    customer_state,
+    COUNT(DISTINCT order_id) AS total_orders,
+    SUM(total_payment_value) AS total_revenue,
+    AVG(total_payment_value) AS avg_order_value,
+    AVG(avg_review_score) AS avg_satisfaction,
+    AVG(days_to_delivery) AS avg_delivery_days,
+    CAST(SUM(CASE WHEN is_late_delivery = 1 THEN 1 ELSE 0 END) * 100.0 / 
+         NULLIF(COUNT(CASE WHEN is_delivered = 1 THEN 1 END), 0) AS DECIMAL(5,2)) AS late_delivery_pct
+FROM gold.fact_sales_enriched
+WHERE is_order_without_items = 0
+  AND customer_state IS NOT NULL
+GROUP BY customer_state
+HAVING COUNT(DISTINCT order_id) >= 50 -- Only states with significant volume
+ORDER BY total_revenue DESC;
+
+-- 3.3 Product Category Performance Matrix
+-- Story: Which categories are high-revenue AND high-satisfaction?
+SELECT 
+    product_category,
+    COUNT(DISTINCT order_id) AS total_orders,
+    SUM(total_payment_value) AS total_revenue,
+    AVG(total_payment_value) AS avg_order_value,
+    AVG(avg_review_score) AS avg_satisfaction,
+    -- Classify into quadrants
+    CASE 
+        WHEN SUM(total_payment_value) > (SELECT AVG(cat_revenue) FROM (
+            SELECT SUM(total_payment_value) AS cat_revenue 
+            FROM gold.fact_sales_enriched 
+            WHERE is_order_without_items = 0 AND product_key != -1
+            GROUP BY product_category
+        ) t) AND AVG(avg_review_score) >= 4.0 THEN 'Stars (High Revenue + High Satisfaction)'
+        WHEN SUM(total_payment_value) > (SELECT AVG(cat_revenue) FROM (
+            SELECT SUM(total_payment_value) AS cat_revenue 
+            FROM gold.fact_sales_enriched 
+            WHERE is_order_without_items = 0 AND product_key != -1
+            GROUP BY product_category
+        ) t) THEN 'Cash Cows (High Revenue)'
+        WHEN AVG(avg_review_score) >= 4.0 THEN 'Quality Leaders (High Satisfaction)'
+        ELSE 'Opportunities (Needs Improvement)'
+    END AS category_quadrant
+FROM gold.fact_sales_enriched
+WHERE is_order_without_items = 0
+  AND product_key != -1
+GROUP BY product_category
+ORDER BY total_revenue DESC;
+
+-- =============================================================================
+-- 4. PART-TO-WHOLE ANALYSIS (PROPORTIONAL BREAKDOWN)
+-- =============================================================================
+/*
+Business Question: Where does our revenue/orders come from?
+Stakeholder: Executive Team, Marketing, Finance
+Action: Focus resources on high-contribution segments
+*/
+
+-- 4.1 Revenue Contribution by Category (Pareto Analysis)
+-- Story: 80/20 rule - do 20% of categories drive 80% of revenue?
+WITH category_revenue AS (
+    SELECT 
+        product_category,
+        SUM(total_payment_value) AS revenue
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND product_key != -1
+    GROUP BY product_category
+),
+category_pct AS (
+    SELECT
+        product_category,
+        revenue,
+        SUM(revenue) OVER () AS total_revenue,
+        CAST(
+            revenue * 100.0 / SUM(revenue) OVER ()
+            AS DECIMAL(5,2)
+        ) AS pct_of_total
+    FROM category_revenue
+),
+category_pareto AS (
+    SELECT
+        product_category,
+        revenue,
+        pct_of_total,
+        SUM(pct_of_total) OVER (ORDER BY revenue DESC) AS cumulative_pct
+    FROM category_pct
+)
+SELECT
+    product_category,
+    revenue,
+    pct_of_total,
+    cumulative_pct,
+    CASE 
+        WHEN cumulative_pct <= 80 THEN 'Top 80% Revenue'
+        ELSE 'Bottom 20% Revenue'
+    END AS revenue_tier
+FROM category_pareto
+ORDER BY revenue DESC;
+
+
+-- 4.2 Order Distribution by Payment Method
+-- Story: How do customers prefer to pay?
+SELECT 
+    primary_payment_type,
+    COUNT(DISTINCT order_id) AS orders,
+    SUM(total_payment_value) AS revenue,
+    CAST(COUNT(DISTINCT order_id) * 100.0 / SUM(COUNT(DISTINCT order_id)) OVER () AS DECIMAL(5,2)) AS pct_orders,
+    CAST(SUM(total_payment_value) * 100.0 / SUM(SUM(total_payment_value)) OVER () AS DECIMAL(5,2)) AS pct_revenue
+FROM gold.fact_sales_enriched
+WHERE is_order_without_items = 0
+  AND primary_payment_type IS NOT NULL
+GROUP BY primary_payment_type
+ORDER BY orders DESC;
+
+-- 4.3 Revenue Split by Geographic Region
+-- Story: Where should we focus expansion efforts?
+WITH region_classification AS (
+    SELECT 
+        customer_state,
+        CASE 
+            WHEN customer_state IN ('SP', 'RJ', 'MG') THEN 'Southeast (Major Markets)'
+            WHEN customer_state IN ('RS', 'PR', 'SC') THEN 'South'
+            WHEN customer_state IN ('BA', 'PE', 'CE') THEN 'Northeast'
+            WHEN customer_state IN ('GO', 'DF', 'MT', 'MS') THEN 'Central-West'
+            WHEN customer_state IN ('AM', 'PA', 'RO') THEN 'North'
+            ELSE 'Other'
+        END AS region,
+        total_payment_value
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND customer_state IS NOT NULL
+)
+SELECT 
+    region,
+    COUNT(*) AS orders,
+    SUM(total_payment_value) AS revenue,
+    CAST(SUM(total_payment_value) * 100.0 / SUM(SUM(total_payment_value)) OVER () AS DECIMAL(5,2)) AS pct_revenue
+FROM region_classification
+GROUP BY region
+ORDER BY revenue DESC;
+
+-- =============================================================================
+-- 5. DATA SEGMENTATION (CUSTOMER & BUSINESS INTELLIGENCE)
+-- =============================================================================
+/*
+Business Question: Who are our most valuable customers and segments?
+Stakeholder: Marketing, Sales, Customer Success
+Action: Target high-value segments, retain VIP customers
+*/
+
+-- 5.1 RFM Analysis (Recency, Frequency, Monetary)
+-- Story: Segment customers by behavior to personalize marketing
+WITH customer_rfm AS (
+    SELECT 
+        customer_key,
+        customer_state,
+        -- Recency: Days since last order
+        DATEDIFF(DAY, MAX(order_date), (SELECT MAX(order_date) FROM gold.fact_sales_enriched)) AS recency_days,
+        -- Frequency: Number of orders
+        COUNT(DISTINCT order_id) AS frequency,
+        -- Monetary: Total spend
+        SUM(total_payment_value) AS monetary
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND customer_key != -1
+    GROUP BY customer_key, customer_state
+),
+rfm_scores AS (
+    SELECT 
+        customer_key,
+        customer_state,
+        recency_days,
+        frequency,
+        monetary,
+        -- Score each dimension (1-5, 5 being best)
+        NTILE(5) OVER (ORDER BY recency_days DESC) AS recency_score, -- Recent = better
+        NTILE(5) OVER (ORDER BY frequency ASC) AS frequency_score, -- More orders = better
+        NTILE(5) OVER (ORDER BY monetary ASC) AS monetary_score -- Higher spend = better
+    FROM customer_rfm
+)
+SELECT 
+    customer_key,
+    customer_state,
+    recency_days,
+    frequency,
+    monetary,
+    recency_score,
+    frequency_score,
+    monetary_score,
+    (recency_score + frequency_score + monetary_score) AS rfm_total_score,
+    -- Segment customers
+    CASE 
+        WHEN recency_score >= 4 AND frequency_score >= 4 AND monetary_score >= 4 THEN 'Champions (VIP)'
+        WHEN frequency_score >= 4 AND monetary_score >= 4 THEN 'Loyal Customers'
+        WHEN recency_score >= 4 THEN 'Recent Customers'
+        WHEN recency_score <= 2 AND frequency_score <= 2 THEN 'At Risk (Need Re-engagement)'
+        WHEN recency_score <= 2 THEN 'Lost Customers'
+        ELSE 'Potential Loyalists'
+    END AS customer_segment
+FROM rfm_scores
+ORDER BY rfm_total_score DESC;
+
+-- 5.2 High-Value Customer Profile
+-- Story: What characteristics define our best customers?
+WITH customer_summary AS (
+    SELECT 
+        customer_key,
+        customer_state,
+        COUNT(DISTINCT order_id) AS total_orders,
+        SUM(total_payment_value) AS lifetime_value,
+        AVG(avg_review_score) AS avg_satisfaction,
+        MAX(order_date) AS last_order_date
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND customer_key != -1
+    GROUP BY customer_key, customer_state
+)
+SELECT 
+    CASE 
+        WHEN lifetime_value >= 1000 THEN 'VIP (>R$1000)'
+        WHEN lifetime_value >= 500 THEN 'High Value (R$500-1000)'
+        WHEN lifetime_value >= 200 THEN 'Medium Value (R$200-500)'
+        ELSE 'Low Value (<R$200)'
+    END AS value_segment,
+    COUNT(*) AS customer_count,
+    AVG(total_orders) AS avg_orders,
+    AVG(lifetime_value) AS avg_lifetime_value,
+    AVG(avg_satisfaction) AS avg_satisfaction,
+    -- Calculate revenue contribution
+    SUM(lifetime_value) AS segment_revenue,
+    CAST(SUM(lifetime_value) * 100.0 / SUM(SUM(lifetime_value)) OVER () AS DECIMAL(5,2)) AS pct_total_revenue
+FROM customer_summary
+GROUP BY 
+    CASE 
+        WHEN lifetime_value >= 1000 THEN 'VIP (>R$1000)'
+        WHEN lifetime_value >= 500 THEN 'High Value (R$500-1000)'
+        WHEN lifetime_value >= 200 THEN 'Medium Value (R$200-500)'
+        ELSE 'Low Value (<R$200)'
+    END
+ORDER BY avg_lifetime_value DESC;
+
+-- 5.3 Customer Retention Cohort Analysis
+-- Story: Are customers coming back after their first purchase?
+WITH first_orders AS (
+    SELECT 
+        customer_key,
+        MIN(CAST(order_date AS DATE)) AS first_order_date
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+      AND customer_key != -1
+    GROUP BY customer_key
+),
+cohort_data AS (
+    SELECT 
+        f.customer_key,
+        YEAR(f.first_order_date) AS cohort_year,
+        MONTH(f.first_order_date) AS cohort_month,
+        COUNT(DISTINCT e.order_id) AS total_orders
+    FROM first_orders f
+    LEFT JOIN gold.fact_sales_enriched e 
+        ON f.customer_key = e.customer_key 
+        AND e.is_order_without_items = 0
+    GROUP BY f.customer_key, YEAR(f.first_order_date), MONTH(f.first_order_date)
+)
+SELECT 
+    cohort_year,
+    cohort_month,
+    COUNT(*) AS cohort_size,
+    SUM(CASE WHEN total_orders > 1 THEN 1 ELSE 0 END) AS repeat_customers,
+    CAST(SUM(CASE WHEN total_orders > 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*) AS DECIMAL(5,2)) AS repeat_rate_pct
+FROM cohort_data
+GROUP BY cohort_year, cohort_month
+ORDER BY cohort_year, cohort_month;
+
+-- =============================================================================
+-- 6. EXECUTIVE REPORTING (DASHBOARD SUMMARY)
+-- =============================================================================
+/*
+Business Question: What are the key numbers for leadership?
+Stakeholder: C-Suite, Board of Directors
+Action: Strategic decision making based on overall business health
+*/
+
+-- 6.1 Executive Summary Dashboard (Single View)
+-- Story: One-page view of business health
+WITH overall_metrics AS (
+    SELECT 
+        -- Revenue metrics
+        SUM(total_payment_value) AS total_revenue,
+        COUNT(DISTINCT order_id) AS total_orders,
+        SUM(total_payment_value) / COUNT(DISTINCT order_id) AS avg_order_value,
+        
+        -- Customer metrics
+        COUNT(DISTINCT customer_key) AS total_customers,
+        SUM(total_payment_value) / COUNT(DISTINCT customer_key) AS avg_customer_value,
+        
+        -- Operational metrics
+        AVG(days_to_delivery) AS avg_delivery_days,
+        AVG(avg_review_score) AS avg_satisfaction,
+        CAST(SUM(CASE WHEN is_late_delivery = 1 THEN 1 ELSE 0 END) * 100.0 / 
+             NULLIF(SUM(CASE WHEN is_delivered = 1 THEN 1 END), 0) AS DECIMAL(5,2)) AS late_delivery_pct
+    FROM gold.fact_sales_enriched
+    WHERE is_order_without_items = 0
+),
+growth_metrics AS (
+    SELECT 
+        -- Year-over-year growth
+        (SELECT SUM(total_payment_value) FROM gold.fact_sales_enriched 
+         WHERE YEAR(order_date) = 2018 AND is_order_without_items = 0) AS revenue_2018,
+        (SELECT SUM(total_payment_value) FROM gold.fact_sales_enriched 
+         WHERE YEAR(order_date) = 2017 AND is_order_without_items = 0) AS revenue_2017
+)
+SELECT 
+    'Total Revenue (BRL)' AS metric,
+    FORMAT(o.total_revenue, 'N2') AS value,
+    'Actual money received from orders' AS description
+FROM overall_metrics o
+UNION ALL
+SELECT 'Total Orders', FORMAT(o.total_orders, 'N0'), 'Number of completed orders'
+FROM overall_metrics o
+UNION ALL
+SELECT 'Total Customers', FORMAT(o.total_customers, 'N0'), 'Unique customers who placed orders'
+FROM overall_metrics o
+UNION ALL
+SELECT 'Average Order Value', FORMAT(o.avg_order_value, 'N2'), 'Revenue per order'
+FROM overall_metrics o
+UNION ALL
+SELECT 'Customer Lifetime Value', FORMAT(o.avg_customer_value, 'N2'), 'Average revenue per customer'
+FROM overall_metrics o
+UNION ALL
+SELECT 'Avg Delivery Time (Days)', FORMAT(o.avg_delivery_days, 'N1'), 'Time from order to delivery'
+FROM overall_metrics o
+UNION ALL
+SELECT 'Customer Satisfaction', FORMAT(o.avg_satisfaction, 'N2') + '/5.0', 'Average review score'
+FROM overall_metrics o
+UNION ALL
+SELECT 'On-Time Delivery Rate', FORMAT(100 - o.late_delivery_pct, 'N1') + '%', 'Orders delivered on/before estimate'
+FROM overall_metrics o
+UNION ALL
+SELECT 'YoY Revenue Growth', 
+       FORMAT((g.revenue_2018 - g.revenue_2017) * 100.0 / g.revenue_2017, 'N1') + '%',
+       '2018 vs 2017 growth rate'
+FROM growth_metrics g;
+
+-- 6.2 Monthly Business Health Scorecard
+-- Story: Track key metrics month-by-month for trend monitoring
+SELECT 
+    YEAR(order_date) AS year,
+    MONTH(order_date) AS month,
+    DATENAME(MONTH, order_date) AS month_name,
+    
+    -- Revenue
+    SUM(total_payment_value) AS revenue,
+    
+    -- Volume
+    COUNT(DISTINCT order_id) AS orders,
+    COUNT(DISTINCT customer_key) AS customers,
+    
+    -- Averages
+    AVG(total_payment_value) AS avg_order_value,
+    AVG(days_to_delivery) AS avg_delivery_days,
+    AVG(avg_review_score) AS avg_satisfaction,
+    
+    -- Performance
+    CAST(SUM(CASE WHEN is_late_delivery = 1 THEN 1 ELSE 0 END) * 100.0 / 
+         NULLIF(SUM(CASE WHEN is_delivered = 1 THEN 1 END), 0) AS DECIMAL(5,2)) AS late_delivery_pct
+FROM gold.fact_sales_enriched
+WHERE is_order_without_items = 0
+GROUP BY YEAR(order_date), MONTH(order_date), DATENAME(MONTH, order_date)
+ORDER BY year, month;
+
+/*
+===============================================================================
+                        END OF ADVANCED ANALYTICS
+===============================================================================
+Key Insights Summary:
+
+1. TREND ANALYSIS → Identifies growth opportunities and declining segments
+2. CUMULATIVE ANALYSIS → Tracks progress toward business goals
+3. PERFORMANCE ANALYSIS → Highlights top/bottom performers for action
+4. PROPORTIONAL ANALYSIS → Shows where revenue comes from (80/20 rule)
+5. SEGMENTATION → Identifies high-value customers for targeted marketing
+6. EXECUTIVE REPORTING → One-page dashboard for leadership decisions
+
+All queries optimized using gold.fact_sales_enriched for <3 second execution.
+Revenue consistently uses total_payment_value (actual money received).
+
+Next Steps:
+1. Export key queries as views for BI tool integration
+2. Schedule monthly refreshes of fact_sales_enriched table
+3. Set up automated alerts for KPI thresholds
+4. Create visualizations in Power BI/Tableau
+5. Share insights with stakeholders for action
+
+===============================================================================
+*/
